@@ -1,0 +1,133 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#if USE_SUBGROUP_ADD
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+#define BLOCK_SIZE 512
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+// dst = (x - mean) * inv_std * weight + bias, LayerNorm over the last dimension
+layout (push_constant) uniform parameter
+{
+    uint ne00;        // row length
+    uint ne01;
+    uint ne02;
+    uint nb01; uint nb02; uint nb03; // src0 row/channel/sample strides, in elements
+    uint nb11; uint nb12; uint nb13; // dst row/channel/sample strides, in elements
+    uint nrows;       // ne01 * ne02 * ne03
+    uint rows_per_wg; // rows per workgroup, 1 unless ne00 is a power of 2 <= BLOCK_SIZE
+    float eps;
+} p;
+
+layout (binding = 0) readonly buffer A {float data_a[];};
+layout (binding = 1) readonly buffer B {float data_b[];}; // weight, indexed by column
+layout (binding = 2) readonly buffer C {float data_c[];}; // bias, indexed by column
+layout (binding = 3) writeonly buffer D {float data_d[];};
+
+shared vec2 sumsh[BLOCK_SIZE];
+
+// offset of a row in a row-major (i01, i02, i03) tensor with arbitrary strides
+uint row_offset(uint row, uint ne01, uint ne02, uint nb01, uint nb02, uint nb03) {
+    const uint i03 = row / (ne01 * ne02);
+    const uint i02 = (row / ne01) % ne02;
+    const uint i01 = row % ne01;
+    return i03 * nb03 + i02 * nb02 + i01 * nb01;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row_len = p.ne00;
+    const uint rows_per_wg = p.rows_per_wg;
+
+    // Short rows are packed: consecutive lanes cover one row, so every lane works.
+    // With one row per workgroup all lanes belong to row 0.
+    const uint r = rows_per_wg > 1 ? tid / row_len : 0;
+    const uint lane = tid - r * row_len;
+    const uint row = gl_WorkGroupID.x * rows_per_wg + r;
+    const bool valid = row < p.nrows;
+
+    // whole workgroup shares the row index: safe to exit before the barriers
+    if (rows_per_wg == 1 && !valid) {
+        return;
+    }
+
+    const uint a_base = row_offset(row, p.ne01, p.ne02, p.nb01, p.nb02, p.nb03);
+    const uint d_base = row_offset(row, p.ne01, p.ne02, p.nb11, p.nb12, p.nb13);
+
+    vec2 sum = vec2(0.0f, 0.0f);
+    float x[8];
+
+    if (rows_per_wg > 1) {
+        if (valid) {
+            const float xi = data_a[a_base + lane];
+            x[0] = xi;
+            sum = vec2(xi, xi * xi);
+        }
+    } else {
+        // rows up to 8*BLOCK_SIZE wide are kept in registers, longer rows are re-read below
+        [[unroll]] for (uint k = 0; k < 8; ++k) {
+            const uint col = tid + k * BLOCK_SIZE;
+            x[k] = 0.0f;
+            if (col < row_len) {
+                const float xi = data_a[a_base + col];
+                x[k] = xi;
+                sum += vec2(xi, xi * xi);
+            }
+        }
+        for (uint col = tid + 8 * BLOCK_SIZE; col < row_len; col += BLOCK_SIZE) {
+            const float xi = data_a[a_base + col];
+            sum += vec2(xi, xi * xi);
+        }
+    }
+
+    // sum up partial sums
+#if USE_SUBGROUP_ADD
+    if (rows_per_wg == 1) {
+        sum = subgroupAdd(sum);
+        if (subgroupElect()) {
+            sumsh[gl_SubgroupID] = sum;
+        }
+        barrier();
+        sum = vec2(0.0f, 0.0f);
+        // every lane adds the per-subgroup partials; nothing overwrites them afterwards
+        for (uint i = 0; i < gl_NumSubgroups; ++i) {
+            sum += sumsh[i];
+        }
+    } else
+#endif
+    {
+        sumsh[tid] = sum;
+        barrier();
+        for (uint off = (rows_per_wg > 1 ? row_len : BLOCK_SIZE) >> 1; off > 0; off >>= 1) {
+            if (lane < off) {
+                sumsh[tid] += sumsh[tid + off];
+            }
+            barrier();
+        }
+        sum = sumsh[tid - lane];
+    }
+
+    const float mean = sum.x / row_len;
+    const float var = sum.y / row_len - mean * mean;
+    const float inv_std = inversesqrt(var + p.eps);
+
+    if (rows_per_wg > 1) {
+        if (valid) {
+            data_d[d_base + lane] = ((x[0] - mean) * inv_std) * data_b[lane] + data_c[lane];
+        }
+    } else {
+        [[unroll]] for (uint k = 0; k < 8; ++k) {
+            const uint col = tid + k * BLOCK_SIZE;
+            if (col < row_len) {
+                data_d[d_base + col] = ((x[k] - mean) * inv_std) * data_b[col] + data_c[col];
+            }
+        }
+        for (uint col = tid + 8 * BLOCK_SIZE; col < row_len; col += BLOCK_SIZE) {
+            data_d[d_base + col] = ((data_a[a_base + col] - mean) * inv_std) * data_b[col] + data_c[col];
+        }
+    }
+}

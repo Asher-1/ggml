@@ -567,6 +567,123 @@ void ggml_cuda_op_fused_mul(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     }
 }
 
+// Fused element-wise chains over broadcast operands, F32 only:
+//   chain_mul_add:     dst = a*b + c
+//   chain_add_mul_add: dst = (a + b)*c + d
+// Every intermediate is rounded with __fadd_rn / __fmul_rn (no FMA contraction),
+// so the result is bit-identical to the unfused sequence of ADD / MUL kernels.
+struct bin_bcast_chain_operand {
+    const float * ptr;
+    uint3         ne[4]; // fastdiv values of the operand shape
+    uint32_t      s[4];  // element strides, 0 where the dim is 1
+    uint32_t      id;    // bit d set: operand ne[d] == dst ne[d], the modulo is the identity
+};
+
+template <int n_src>
+struct bin_bcast_chain_operands {
+    bin_bcast_chain_operand op[n_src];
+};
+
+struct chain_mul_add {
+    static __device__ __forceinline__ float apply(const float a, const float b, const float c, const float d) {
+        GGML_UNUSED(d);
+        return __fadd_rn(__fmul_rn(a, b), c);
+    }
+};
+
+struct chain_add_mul_add {
+    static __device__ __forceinline__ float apply(const float a, const float b, const float c, const float d) {
+        return __fadd_rn(__fmul_rn(__fadd_rn(a, b), c), d);
+    }
+};
+
+template <typename chain, int n_src>
+static __global__ void k_bin_bcast_chain(float * __restrict__ dst,
+                                         const uint32_t                 ne0,
+                                         const uint32_t                 ne1,
+                                         const uint32_t                 ne2,
+                                         const uint32_t                 ne3,
+                                         const uint3                    prod_012,
+                                         const uint3                    prod_01,
+                                         const uint3                    ne0_fd,
+                                         const bin_bcast_chain_operands<n_src> ops) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i  = blockDim.x * blockIdx.x + threadIdx.x;
+    const uint32_t i3 = fastdiv(i, prod_012);
+    const uint32_t r2 = i - i3 * prod_012.z;
+    const uint32_t i2 = fastdiv(r2, prod_01);
+    const uint32_t r1 = r2 - i2 * prod_01.z;
+    const uint32_t i1 = fastdiv(r1, ne0_fd);
+    const uint32_t i0 = r1 - i1 * ne0_fd.z;
+
+    if (i0 >= ne0 || i1 >= ne1 || i2 >= ne2 || i3 >= ne3) {
+        return;
+    }
+
+    float v[n_src];
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int k = 0; k < n_src; ++k) {
+        const bin_bcast_chain_operand & o = ops.op[k];
+        const uint32_t j0 = (o.id & 1) ? i0 : fastmodulo(i0, o.ne[0]);
+        const uint32_t j1 = (o.id & 2) ? i1 : fastmodulo(i1, o.ne[1]);
+        const uint32_t j2 = (o.id & 4) ? i2 : fastmodulo(i2, o.ne[2]);
+        const uint32_t j3 = (o.id & 8) ? i3 : fastmodulo(i3, o.ne[3]);
+        const size_t off = size_t(j0) * o.s[0] + size_t(j1) * o.s[1]
+                         + size_t(j2) * o.s[2] + size_t(j3) * o.s[3];
+        v[k] = o.ptr[off];
+    }
+
+    dst[i] = chain::apply(v[0], v[1], v[2], n_src > 3 ? v[3] : 0.0f);
+}
+
+template <typename chain, int n_src>
+static void launch_bin_bcast_chain(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+    const int64_t total = ne0 * ne1 * ne2 * ne3;
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(total <= std::numeric_limits<uint32_t>::max());
+
+    bin_bcast_chain_operands<n_src> ops = {};
+    for (int k = 0; k < n_src; ++k) {
+        const ggml_tensor * src = dst->src[k];
+        GGML_ASSERT(src->type == GGML_TYPE_F32);
+        GGML_ASSERT(ggml_can_repeat(src, dst));
+        ops.op[k].ptr = (const float *) src->data;
+        ops.op[k].id  = 0;
+        for (int d = 0; d < 4; ++d) {
+            GGML_ASSERT(src->ne[d] <= std::numeric_limits<uint32_t>::max());
+            GGML_ASSERT(src->nb[d] % sizeof(float) == 0);
+            ops.op[k].ne[d] = init_fastdiv_values((uint32_t) src->ne[d]);
+            ops.op[k].s[d]  = src->ne[d] == 1 ? 0 : (uint32_t) (src->nb[d] / sizeof(float));
+            if (src->ne[d] == dst->ne[d]) {
+                ops.op[k].id |= 1u << d;
+            }
+        }
+    }
+
+    const int     block = 256;
+    const int64_t grid  = (total + block - 1) / block;
+    const uint3 prod_012 = init_fastdiv_values((uint32_t) (ne0 * ne1 * ne2));
+    const uint3 prod_01  = init_fastdiv_values((uint32_t) (ne0 * ne1));
+    const uint3 ne0_fd   = init_fastdiv_values((uint32_t) ne0);
+
+    const ggml_cuda_kernel_launch_params launch_params((dim3) grid, block, 0, ctx.stream());
+    ggml_cuda_kernel_launch(k_bin_bcast_chain<chain, n_src>, launch_params,
+        (float *) dst->data, (uint32_t) ne0, (uint32_t) ne1, (uint32_t) ne2, (uint32_t) ne3,
+        prod_012, prod_01, ne0_fd, ops);
+}
+
+void ggml_cuda_op_fused_mul_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    launch_bin_bcast_chain<chain_mul_add, 3>(ctx, dst);
+}
+
+void ggml_cuda_op_fused_add_mul_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    launch_bin_bcast_chain<chain_add_mul_add, 4>(ctx, dst);
+}
+
 void ggml_cuda_op_repeat_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 

@@ -1,0 +1,78 @@
+#version 450
+
+#include "utils.glsl"
+
+// Fused element-wise chains over broadcast operands, F32 only:
+//   add_mul_add == 0 : dst = a*b + c        (MUL -> ADD,        3 operands)
+//   add_mul_add == 1 : dst = (a + b)*c + d  (ADD -> MUL -> ADD, 4 operands)
+// Every intermediate is declared `precise` so the compiler cannot contract the
+// multiply and add into an FMA: the result is bit-identical to the unfused
+// sequence of ADD / MUL kernels (mirrors the CUDA __fadd_rn / __fmul_rn chain).
+
+layout (push_constant) uniform parameter
+{
+    // dst shape (dst is contiguous, so its flat index is the dispatch index)
+    uint ne0; uint ne1; uint ne2; uint ne3;
+
+    // per-operand strides (in elements) and shapes (for broadcast modulo)
+    uint nb[4][4];
+    uint ne[4][4];
+} p;
+
+// No readonly/writeonly decorations on the aliasing operands: an operand may
+// alias dst exactly in place (the framework's elementwise overlap check allows
+// only that case), and each lane reads its operands before writing dst[idx].
+layout (binding = 0) buffer A {float data_a[];};
+layout (binding = 1) buffer B {float data_b[];};
+layout (binding = 2) buffer C {float data_c[];};
+layout (binding = 3) buffer E {float data_e[];};
+layout (binding = 4) buffer D {float data_d[];};
+
+layout (constant_id = 0) const uint add_mul_add = 0;
+
+uint get_idx() {
+    return gl_GlobalInvocationID.z * 262144 + gl_GlobalInvocationID.y * 512 + gl_GlobalInvocationID.x;
+}
+
+const uint num_threads = 512;
+
+layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
+
+// broadcast index of operand s: modulo each dim by the operand's extent
+uint operand_idx(uint s, uint i0, uint i1, uint i2, uint i3) {
+    return fastmod(i0, p.ne[s][0])*p.nb[s][0] + fastmod(i1, p.ne[s][1])*p.nb[s][1]
+         + fastmod(i2, p.ne[s][2])*p.nb[s][2] + fastmod(i3, p.ne[s][3])*p.nb[s][3];
+}
+
+void main() {
+    // One element per thread, 512 threads per workgroup (wg_denoms {512,1,1}).
+    // Do NOT switch to the multi_add-style 256 threads x 2 unrolled iterations:
+    // with the `precise` intermediates below, that loop dropped half of the
+    // second-iteration writes on NVIDIA (only n/2+256 elements landed).
+    uint idx = get_idx();
+
+    uint ne = p.ne0 * p.ne1 * p.ne2 * p.ne3;
+    if (idx >= ne) {
+        return;
+    }
+
+    uint i0, i1, i2, i3;
+    get_indices(idx, i0, i1, i2, i3, p.ne0, p.ne1, p.ne2, p.ne3);
+
+    float a = data_a[operand_idx(0, i0, i1, i2, i3)];
+    float b = data_b[operand_idx(1, i0, i1, i2, i3)];
+    float c = data_c[operand_idx(2, i0, i1, i2, i3)];
+
+    precise float r;
+    if (add_mul_add == 1) {
+        float d = data_e[operand_idx(3, i0, i1, i2, i3)];
+        precise float ab  = a + b;
+        precise float abc = ab * c;
+        r = abc + d;
+    } else {
+        precise float ab = a * b;
+        r = ab + c;
+    }
+
+    data_d[idx] = r;
+}

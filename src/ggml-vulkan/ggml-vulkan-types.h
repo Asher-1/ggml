@@ -580,6 +580,14 @@ static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { G
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
 
+// LayerNorm with its weight and bias
+static constexpr std::initializer_list<ggml_op> norm_mul_add_pattern           { GGML_OP_NORM,     GGML_OP_MUL, GGML_OP_ADD };
+
+// element-wise ADD/MUL chains over broadcast operands (bias add + LayerScale +
+// residual, and the RoPE combine), F32, bit-exact with the unfused op sequence
+static constexpr std::initializer_list<ggml_op> bin_bcast_mul_add_pattern      { GGML_OP_MUL, GGML_OP_ADD };
+static constexpr std::initializer_list<ggml_op> bin_bcast_add_mul_add_pattern  { GGML_OP_ADD, GGML_OP_MUL, GGML_OP_ADD };
+
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS };
@@ -757,6 +765,8 @@ struct vk_device_struct {
     bool subgroup_clustered;
     bool subgroup_vote;
     bool multi_add;
+    // element-wise ADD/MUL chain fusion (needs maxPushConstantsSize >= 144)
+    bool bin_bcast_chain;
     bool shader_int64;
     bool buffer_device_address;
     bool vulkan_memory_model;
@@ -921,6 +931,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_set_rows_i32[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
+    vk_pipeline pipeline_norm_mul_add_f32;
+    // [0] = a*b+c (MUL->ADD), [1] = (a+b)*c+d (ADD->MUL->ADD)
+    vk_pipeline pipeline_bin_bcast_chain_f32[2];
     vk_pipeline pipeline_group_norm_f32;
     // [src/dst 0=fp32,1=bf16][mul]
     std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
@@ -1368,6 +1381,10 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    // NORM -> MUL -> ADD (LayerNorm affine) fused into one shader
+    bool fused_norm_mul_add {};
+    // element-wise ADD/MUL chain fused into one shader
+    bool fused_bin_bcast_chain {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

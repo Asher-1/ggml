@@ -333,6 +333,36 @@ struct vk_op_unary_push_constants {
 
 static_assert(sizeof(vk_op_unary_push_constants) <= 128, "sizeof(vk_op_unary_push_constants) must be <= 128");
 
+// NORM -> MUL -> ADD fusion: contiguous f32 rows, indexed as row * ne00 + col
+struct vk_op_norm_mul_add_push_constants {
+    uint32_t ne00;        // row length
+    uint32_t ne01;
+    uint32_t ne02;
+    uint32_t nb01;        // src0 strides, in elements
+    uint32_t nb02;
+    uint32_t nb03;
+    uint32_t nb11;        // dst strides, in elements
+    uint32_t nb12;
+    uint32_t nb13;
+    uint32_t nrows;       // ne01 * ne02 * ne03
+    uint32_t rows_per_wg; // rows per workgroup, 1 unless ne00 is a power of 2 <= 512
+    float eps;
+};
+
+// Fused element-wise ADD/MUL chains over broadcast operands, F32 only:
+//   add_mul_add == 0 : dst = a*b + c        (3 operands)
+//   add_mul_add == 1 : dst = (a + b)*c + d  (4 operands)
+// dst is contiguous so its flat index is the dispatch index; each operand carries
+// its own shape (broadcast modulo) and strides. 36 uints = 144 bytes, needs a
+// device with maxPushConstantsSize >= 144 (gated like multi_add).
+struct vk_op_bin_bcast_chain_push_constants {
+    uint32_t ne0; uint32_t ne1; uint32_t ne2; uint32_t ne3; // dst shape
+    uint32_t nb[4][4];   // operand strides, in elements
+    uint32_t ne[4][4];   // operand shapes, for broadcast
+};
+
+static_assert(sizeof(vk_op_bin_bcast_chain_push_constants) <= 256);
+
 static vk_op_unary_push_constants vk_op_unary_push_constants_init(const ggml_tensor * src0, const ggml_tensor * dst, int64_t ne = 0) {
     GGML_ASSERT(ne != 0 || (ggml_nelements(src0) == ggml_nelements(dst)));
     ne = ne != 0 ? ne : ggml_nelements(dst);

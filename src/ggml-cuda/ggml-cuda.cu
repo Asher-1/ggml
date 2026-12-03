@@ -82,6 +82,7 @@
 #include <atomic>
 #include <charconv>
 #include <cinttypes>
+#include <array>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -1908,8 +1909,104 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
 };
 
+// cuBLASLt GEMM with the bias vector applied in the epilogue (F32 output, F32 accumulation).
+// The plan (descriptors + heuristic algo) is cached per shape: the heuristic query is host-side
+// work and would otherwise cost more than the separate add kernel it replaces.
+struct ggml_cuda_cublaslt_bias_plan {
+    cublasLtMatmulDesc_t   op_desc = nullptr;
+    cublasLtMatrixLayout_t a_desc  = nullptr;
+    cublasLtMatrixLayout_t b_desc  = nullptr;
+    cublasLtMatrixLayout_t d_desc  = nullptr;
+    cublasLtMatmulAlgo_t   algo    = {};
+    size_t                 workspace = 0;
+};
+
+static bool ggml_cuda_cublaslt_bias_gemm(
+        ggml_backend_cuda_context & ctx,
+        const void * a, const void * b, float * d, const void * bias,
+        cudaDataType_t type_a, cudaDataType_t type_b,
+        int64_t m, int64_t n, int64_t k, int64_t lda, int64_t ldb, int64_t ldc) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
+        return false;
+    }
+
+    const std::array<int64_t, 8> key = { m, n, k, lda, ldb, ldc, (int64_t) type_a, (int64_t) type_b };
+    static std::map<std::array<int64_t, 8>, ggml_cuda_cublaslt_bias_plan> cache;
+    static std::mutex mutex;
+
+    ggml_cuda_cublaslt_bias_plan plan;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = cache.find(key);
+        if (it == cache.end()) {
+            cublasLtMatmulDesc_t op_desc = nullptr;
+            if (cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
+                const cublasOperation_t trans_a = CUBLAS_OP_T;
+                const cublasOperation_t trans_b = CUBLAS_OP_N;
+                const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+                CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)));
+                CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)));
+                CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
+                CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.a_desc, type_a, k, m, lda));
+                CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.b_desc, type_b, k, n, ldb));
+                CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.d_desc, CUDA_R_32F, m, n, ldc));
+
+                cublasLtMatmulPreference_t preference;
+                CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&preference));
+                const size_t max_workspace = 32ull * 1024 * 1024;
+                CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+                    preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_workspace, sizeof(max_workspace)));
+                cublasLtMatmulHeuristicResult_t heuristic;
+                int returned = 0;
+                const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(
+                    ctx.cublaslt_handle(), op_desc, plan.a_desc, plan.b_desc, plan.d_desc, plan.d_desc,
+                    preference, 1, &heuristic, &returned);
+                CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(preference));
+                if (status == CUBLAS_STATUS_SUCCESS && returned > 0) {
+                    plan.op_desc   = op_desc;
+                    plan.algo      = heuristic.algo;
+                    plan.workspace = heuristic.workspaceSize;
+                } else {
+                    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(plan.d_desc));
+                    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(plan.b_desc));
+                    CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(plan.a_desc));
+                    CUBLAS_CHECK(cublasLtMatmulDescDestroy(op_desc));
+                    plan = {};
+                }
+            }
+            it = cache.emplace(key, plan).first;
+        }
+        plan = it->second;
+
+        if (plan.op_desc == nullptr) {
+            return false;
+        }
+
+        // the bias pointer is per call, not part of the cached shape
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
+
+        ggml_cuda_pool_alloc<char> ws(ctx.pool());
+        if (plan.workspace > 0) {
+            ws.alloc(plan.workspace);
+        }
+        const float alpha = 1.0f;
+        const float beta  = 0.0f;
+        CUBLAS_CHECK(cublasLtMatmul(ctx.cublaslt_handle(), plan.op_desc, &alpha,
+            a, plan.a_desc, b, plan.b_desc, &beta, d, plan.d_desc, d, plan.d_desc,
+            &plan.algo, plan.workspace > 0 ? ws.get() : nullptr, plan.workspace, ctx.stream()));
+    }
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, a, b, d, bias, type_a, type_b, m, n, k, lda, ldb, ldc);
+    return false;
+#endif
+}
+
 template<ggml_type compute_type>
-static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion = nullptr) {
     using traits = batched_mul_mat_traits<compute_type>;
     using cuda_t = typename traits::cuda_type;
 
@@ -2033,6 +2130,19 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         }
     }
 
+    // Fused bias: a broadcast F32 bias vector rides the epilogue instead of a separate add kernel.
+    // Only the single-matrix F32-output case; the batched and F16-output paths keep the plain GEMM.
+    if (fusion && fusion->x_bias && ne12 == 1 && ne13 == 1 &&
+            cu_data_type == CUDA_R_32F && cu_compute_type == CUBLAS_COMPUTE_32F) {
+        const ggml_tensor * bias = fusion->x_bias;
+        if (bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) &&
+                bias->ne[0] == ne01 && bias->ne[1] == 1 && bias->ne[2] == 1 && bias->ne[3] == 1 &&
+                ggml_cuda_cublaslt_bias_gemm(ctx, src0_ptr, src1_ptr, (float *) dst_ptr, bias->data,
+                    cu_data_type_a, cu_data_type_b, ne01, ne11, ne10, s01, s11, ldc)) {
+            return true;
+        }
+    }
+
     GGML_ASSERT(ne12 % ne02 == 0);
     GGML_ASSERT(ne13 % ne03 == 0);
 
@@ -2120,11 +2230,14 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
         to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
     }
+    return false;
 }
 
-static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion = nullptr, const ggml_tensor * prec_node = nullptr) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    const ggml_prec prec = ggml_prec_get_acc(dst);
+    // with a fused bias the destination is the ADD node; the precision request lives on the MUL_MAT
+    const ggml_prec prec = ggml_prec_get_acc(prec_node != nullptr ? prec_node : dst);
     ggml_type compute_type = src0->type;
     if (ggml_is_quantized(compute_type) || compute_type == GGML_TYPE_F8_E4M3) {
         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
@@ -2175,6 +2288,9 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         const int64_t rows_per_chunk = std::max<int64_t>(1, (int64_t) (max_src0_convert_size / f32_row_size));
 
         if (rows_per_chunk < src0->ne[1]) {
+            if (fusion != nullptr) {
+                return false;  // the bias epilogue cannot be applied per chunk
+            }
             ggml_tensor src0_chunk = *src0;
             ggml_tensor dst_chunk = *dst;
 
@@ -2187,23 +2303,63 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 
                 ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, &src0_chunk, src1, &dst_chunk);
             }
-            return;
+            return false;
         }
     }
 
     switch (compute_type) {
         case GGML_TYPE_F32:
-            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, src0, src1, dst);
-            break;
+            return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, src0, src1, dst, fusion);
         case GGML_TYPE_BF16:
-            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst);
-            break;
+            return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst, fusion);
         case GGML_TYPE_F16:
-            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst);
-            break;
+            return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst, fusion);
         default:
             GGML_ABORT("fatal error");
     }
+}
+
+// Whether ggml_cuda_mul_mat would reach the cuBLAS path for this shape: the bias-epilogue
+// fusion must not steal a matmul from a faster custom kernel (mmvf / mmf / mmvq / mmq).
+static bool ggml_cuda_mul_mat_cublas_route(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (src0->type == GGML_TYPE_F8_E4M3 || src0->type == GGML_TYPE_NVFP4) {
+        return false;
+    }
+    if (ggml_cuda_op_mul_mat_use_fwht(dst)) {
+        return false;
+    }
+    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
+        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+    if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return true;
+    }
+    const int device    = ggml_cuda_get_device();
+    const int cc        = ggml_cuda_info().devices[device].cc;
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    const int64_t ne11  = src1->ne[1];
+    if (ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11)) {
+        return false;
+    }
+    if (src0->ne[1] == 1 && ne11 > MMVF_MAX_BATCH_SIZE && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            src0->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+            ggml_cuda_should_use_mmvf(src1, cc, warp_size, /*ne11 =*/ 1)) {
+        return false;
+    }
+    if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+        return false;
+    }
+    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
+    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+        return false;
+    }
+    if (use_mmq_few) {
+        return false;
+    }
+    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+        return false;
+    }
+    return true;
 }
 
 static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
@@ -4726,6 +4882,85 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // Fused element-wise chains: (a+b)*c+d (bias add + LayerScale + residual)
+    // and a*b+c (e.g. the RoPE combine). F32 only; the kernel rounds every
+    // intermediate to F32 (__fadd_rn/__fmul_rn, no FMA contraction), so the
+    // result is bit-identical to the unfused op sequence.
+    if ((node->op == GGML_OP_ADD || node->op == GGML_OP_MUL) &&
+            getenv("GGML_CUDA_DISABLE_CHAIN_FUSION") == nullptr) {
+        const ggml_op ops3[3] = { GGML_OP_ADD, GGML_OP_MUL, GGML_OP_ADD };
+        const ggml_op ops2[2] = { GGML_OP_MUL, GGML_OP_ADD };
+        const bool is3 = node->op == GGML_OP_ADD && ggml_can_fuse(cgraph, i, ops3, 3);
+        const bool is2 = !is3 && node->op == GGML_OP_MUL && ggml_can_fuse(cgraph, i, ops2, 2);
+        if (is3 || is2) {
+            const int n_op = is3 ? 3 : 2;
+            ggml_tensor * last = cgraph->nodes[i + n_op - 1];
+            const ggml_tensor * operands[4] = {};
+            if (is3) {
+                const ggml_tensor * add0 = cgraph->nodes[i];
+                const ggml_tensor * mul  = cgraph->nodes[i + 1];
+                operands[0] = add0->src[0];
+                operands[1] = add0->src[1];
+                operands[2] = mul->src[0] == add0 ? mul->src[1] : mul->src[0];
+                operands[3] = last->src[0] == mul ? last->src[1] : last->src[0];
+            } else {
+                const ggml_tensor * mul = cgraph->nodes[i];
+                operands[0] = mul->src[0];
+                operands[1] = mul->src[1];
+                operands[2] = last->src[0] == mul ? last->src[1] : last->src[0];
+            }
+            bool ok = ggml_is_contiguous(last);
+            for (int j = 0; j < n_op && ok; ++j) {
+                ok = cgraph->nodes[i + j]->type == GGML_TYPE_F32;
+            }
+            for (int k = 0; k < n_op + 1 && ok; ++k) {
+                ok = operands[k]->type == GGML_TYPE_F32 && ggml_can_repeat(operands[k], last);
+            }
+            if (ok) {
+                // The chain kernel reads every operand of element i before writing
+                // dst[i], so an operand may alias dst exactly in place (same data,
+                // shape and layout -> the broadcast index is the identity). Any
+                // other overlap with a non-elided operand is rejected. Elided
+                // intermediates are never read, their memory may be reused freely.
+                auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+                    const int64_t as = (int64_t) a->data, ae = as + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+                    const int64_t bs = (int64_t) b->data, be = bs + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+                    return (bs <= as && as < be) || (as <= bs && bs < ae);
+                };
+                for (int j = i; j < i + n_op && ok; ++j) {
+                    for (int s = 0; s < GGML_MAX_SRC && ok; ++s) {
+                        const ggml_tensor * src = cgraph->nodes[j]->src[s];
+                        if (!src || src->op == GGML_OP_NONE) {
+                            continue;
+                        }
+                        bool elided = false;
+                        for (int k = i; k < j; ++k) {
+                            if (cgraph->nodes[k] == src) { elided = true; break; }
+                        }
+                        if (elided || !overlap(src, last)) {
+                            continue;
+                        }
+                        ok = src->data == last->data && ggml_are_same_shape(src, last) && ggml_are_same_layout(src, last);
+                    }
+                }
+            }
+            if (ok) {
+                ggml_tensor fused_node;
+                memcpy(&fused_node, last, sizeof(ggml_tensor));
+                for (int k = 0; k < n_op + 1; ++k) {
+                    fused_node.src[k] = (ggml_tensor *) operands[k];
+                }
+                fused_node.data = last->data;
+                if (is3) {
+                    ggml_cuda_op_fused_add_mul_add(*cuda_ctx, &fused_node);
+                } else {
+                    ggml_cuda_op_fused_mul_add(*cuda_ctx, &fused_node);
+                }
+                return n_op - 1;
+            }
+        }
+    }
+
     // multi-(add or mul)
     if (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL) {
         int     n_fuse = 0;
@@ -5272,25 +5507,45 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             continue;
         }
 
-        if (bias_op == GGML_OP_ADD && !ggml_are_same_shape(bias_node->src[0], bias_node->src[1])) {
+        const bool same_shape_bias = bias_op != GGML_OP_ADD || ggml_are_same_shape(bias_node->src[0], bias_node->src[1]);
+
+        // A broadcast F32 bias vector can ride the cuBLASLt epilogue instead of a separate add kernel.
+        const bool vector_bias = bias_op == GGML_OP_ADD && !same_shape_bias &&
+            bias_tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(bias_tensor) &&
+            bias_tensor->ne[0] == bias_node->ne[0] &&
+            bias_tensor->ne[1] == 1 && bias_tensor->ne[2] == 1 && bias_tensor->ne[3] == 1;
+
+        if (!same_shape_bias && !vector_bias) {
             continue;
         }
 
         ggml_cuda_mm_fusion_args_host fusion_data{};
         fusion_data.x_bias = bias_tensor;
 
-        if (ggml_cuda_should_fuse_mul_mat_vec_f(mm_node)) {
+        if (same_shape_bias && ggml_cuda_should_fuse_mul_mat_vec_f(mm_node)) {
             ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
             fused_mul_mat_vec = true;
             fused_node_count  = 2;
             break;
         }
 
-        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+        if (same_shape_bias && ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
             fused_mul_mat_vec = true;
             fused_node_count  = 2;
             break;
+        }
+
+        // Keep the fusion to the mid-N streaming shapes (N = 581 here): the tiny-N
+        // camera-head GEMMs (N = 1 streaming, N = frames in the prefix batch) are
+        // GEMV-like, where one saved launch does not pay for the epilogue kernel, and
+        // the large-N one-shot backbone batch (N = 4648) keeps the plain GEMM.
+        if (vector_bias && mm_node->ne[1] >= 64 && mm_node->ne[1] <= 2048 &&
+                getenv("GGML_CUDA_DISABLE_MM_BIAS_FUSION") == nullptr &&
+                ggml_cuda_mul_mat_cublas_route(src0, src1, bias_node)) {
+            if (ggml_cuda_mul_mat_cublas(*cuda_ctx, src0, src1, bias_node, &fusion_data, mm_node)) {
+                return 1;
+            }
         }
     }
 
